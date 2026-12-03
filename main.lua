@@ -55,12 +55,14 @@ end
 
 -- foo.txt -> foo.txt.age, then foo.txt_1.age, foo.txt_2.age, ...
 local function encrypted_name(path)
-	local candidate = path .. ".age"
+	if not exists(path .. ".age") then
+		return path .. ".age"
+	end
 	for i = 1, MAX_SUFFIX do
+		local candidate = string.format("%s_%d.age", path, i)
 		if not exists(candidate) then
 			return candidate
 		end
-		candidate = string.format("%s_%d.age", path, i)
 	end
 	return nil
 end
@@ -74,12 +76,14 @@ local function decrypted_name(path)
 	if not stem then
 		stem, ext = name, ""
 	end
-	local candidate = base
+	if not exists(base) then
+		return base
+	end
 	for i = 1, MAX_SUFFIX do
+		local candidate = string.format("%s%s_%d%s", dir, stem, i, ext)
 		if not exists(candidate) then
 			return candidate
 		end
-		candidate = string.format("%s%s_%d%s", dir, stem, i, ext)
 	end
 	return nil
 end

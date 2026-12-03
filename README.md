@@ -93,6 +93,14 @@ Defaults follow `$XDG_CONFIG_HOME` when it's set. A leading `~/` is expanded.
 
 ## Development
 
+Tests replace Yazi's globals, `age` and `fzf` with in-memory fakes and need nothing but Lua (5.4+):
+
+```sh
+lua tests/main_test.lua
+```
+
+They run on every push and pull request. Format with [StyLua](https://github.com/JohnnyMorganz/StyLua) (`stylua main.lua tests/`).
+
 For editor completion and type checking, install Yazi's type definitions (`.luarc.json` points LuaLS at them):
 
 ```sh
