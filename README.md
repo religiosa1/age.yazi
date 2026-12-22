@@ -6,12 +6,17 @@ It works on the selected files, or the hovered one if nothing is selected.
 Files that are already age-encrypted (detected by their header, not the
 extension) are decrypted; everything else is encrypted.
 
+The mode only decides how files get **encrypted**:
+
 - **Key mode** (`plugin age`): encrypts to recipients from `recipients_dir`.
   If there's only one recipients file, it's used directly; otherwise you pick
-  one or more with [fzf](https://github.com/junegunn/fzf). Decryption tries
-  every identity in `identities_dir`.
-- **Passphrase mode** (`plugin age passphrase`): asks for a passphrase once for
-  the whole selection (twice when encrypting, to confirm).
+  one or more with [fzf](https://github.com/junegunn/fzf).
+- **Passphrase mode** (`plugin age passphrase`): encrypts with a passphrase,
+  asked once for the whole selection (twice, to confirm).
+
+**Decryption** follows each file's header, in either mode: passphrase-encrypted
+files ask for the passphrase (once per selection), the rest are decrypted with
+every identity in `identities_dir`.
 
 Output goes next to the source file, which is kept:
 
@@ -88,8 +93,6 @@ Defaults follow `$XDG_CONFIG_HOME` when it's set. A leading `~/` is expanded.
 - In passphrase mode the passphrase reaches age through the `AGE_PASSPHRASE`
   environment variable (that's how `age-plugin-batchpass` works), so while age
   runs it's readable by your user and root via `/proc`.
-- A file that's passphrase-encrypted can't be decrypted in key mode, and vice versa;
-  use the matching mode.
 
 ## Development
 
