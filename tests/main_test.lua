@@ -372,6 +372,23 @@ tests["missing identities is an error"] = function()
 	expect_notice("error", "No identities in " .. IDENTITIES)
 end
 
+tests["missing identities skips only key files"] = function()
+	passphrase_run({
+		files = {
+			["a.txt"] = file("a"),
+			["key.age"] = file(mock.encrypted({ "key:K1" }, "k")),
+			["pass.age"] = file(mock.encrypted({ "pass:pw" }, "p")),
+		},
+		selected = { "a.txt", "key.age", "pass.age" },
+		keys = {},
+		input_replies = confirmed("pw"),
+	})
+	expect_equal(listing(), "a.txt a.txt.age key.age pass pass.age", "listing")
+	expect_equal(#age_calls(), 2, "age runs")
+	expect_notice("error", "Encrypted 1, decrypted 1")
+	expect_contains(last_notice().content, "No identities in " .. IDENTITIES .. ", skipped 1", "notification")
+end
+
 tests["passphrase-protected identity hides ui while decrypting"] = function()
 	local keys = { [IDENTITIES .. "/me"] = file(mock.encrypted({ "pass:pw" }, "K1\n")) }
 	run({ files = { ["a.age"] = file(mock.encrypted({ "key:K1" }, "x")) }, hovered = "a.age", keys = keys })
@@ -462,6 +479,84 @@ tests["empty passphrase is treated as cancel"] = function()
 	passphrase_run({ files = { ["a.txt"] = file("a") }, hovered = "a.txt", input_replies = once("") })
 	expect_equal(#age_calls(), 0, "age runs")
 	expect_equal(#mock.input_calls, 1, "input prompts")
+end
+
+-- Decryption follows the file, not the mode
+
+tests["key mode decrypts a passphrase file with batchpass"] = function()
+	run({
+		files = { ["a.age"] = file(mock.encrypted({ "pass:pw" }, "x")) },
+		hovered = "a.age",
+		input_replies = once("pw"),
+	})
+	expect_equal(#mock.input_calls, 1, "input prompts")
+	local call = age_calls()[1]
+	expect_equal(flag_values(call.args, "-j"), "batchpass", "plugin")
+	expect_equal(flag_values(call.args, "-i"), "", "identities")
+	expect_equal(content("a"), "x", "decrypted")
+	expect_notice("info", "Encrypted 0, decrypted 1")
+end
+
+tests["key mode detects armored passphrase files"] = function()
+	run({
+		files = { ["a.age"] = file(mock.encrypted({ "pass:pw" }, "x", true)) },
+		hovered = "a.age",
+		input_replies = once("pw"),
+	})
+	expect_equal(content("a"), "x", "decrypted")
+end
+
+tests["key mode decrypting only passphrase files needs no identities"] = function()
+	run({
+		files = { ["a.age"] = file(mock.encrypted({ "pass:pw" }, "x")) },
+		hovered = "a.age",
+		keys = {},
+		input_replies = once("pw"),
+	})
+	expect_equal(content("a"), "x", "decrypted")
+end
+
+tests["key mode encrypting with a passphrase file asks once and keeps recipients"] = function()
+	run({
+		files = { ["a.txt"] = file("a"), ["b.age"] = file(mock.encrypted({ "pass:pw" }, "b")) },
+		selected = { "a.txt", "b.age" },
+		input_replies = once("pw"),
+	})
+	expect_equal(#mock.input_calls, 1, "input prompts")
+	local encrypt_call = age_calls()[1]
+	expect_equal(flag_values(encrypt_call.args, "-R"), RECIPIENTS .. "/me", "recipients")
+	expect_equal(encrypt_call.env.AGE_PASSPHRASE, nil, "AGE_PASSPHRASE on encrypt")
+	expect_equal(content("a.txt.age"), mock.encrypted({ "key:K1" }, "a"), "encrypted to key")
+	expect_notice("info", "Encrypted 1, decrypted 1")
+end
+
+tests["passphrase mode decrypts a key file with identities and no prompt"] = function()
+	local keys = { [IDENTITIES .. "/me"] = file(mock.encrypted({ "pass:idpw" }, "K1\n")) }
+	passphrase_run({
+		files = { ["a.age"] = file(mock.encrypted({ "key:K1" }, "x", true)) },
+		hovered = "a.age",
+		keys = keys,
+	})
+	expect_equal(#mock.input_calls, 0, "input prompts")
+	local call = age_calls()[1]
+	expect_equal(flag_values(call.args, "-i"), IDENTITIES .. "/me", "identities")
+	expect_equal(flag_values(call.args, "-j"), "", "plugin")
+	expect_equal(call.hidden, true, "age runs with ui hidden")
+	expect_equal(content("a"), "x", "decrypted")
+	expect_ui_restored()
+end
+
+tests["passphrase mode encrypts with passphrase and decrypts key files with identities"] = function()
+	passphrase_run({
+		files = { ["a.txt"] = file("a"), ["b.age"] = file(mock.encrypted({ "key:K1" }, "b")) },
+		selected = { "a.txt", "b.age" },
+		input_replies = confirmed("pw"),
+	})
+	expect_equal(#mock.input_calls, 2, "input prompts")
+	expect_equal(fzf_called(), nil, "fzf")
+	expect_equal(content("a.txt.age"), mock.encrypted({ "pass:pw" }, "a"), "encrypted with passphrase")
+	expect_equal(content("b"), "b", "decrypted")
+	expect_notice("info", "Encrypted 1, decrypted 1")
 end
 
 -- Failures

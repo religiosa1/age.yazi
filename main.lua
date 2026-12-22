@@ -1,9 +1,10 @@
 --- @since 26.5.6
 -- Encrypt/decrypt selected (or hovered) files with age.
---   plugin age              recipients from recipients_dir (fzf pick if several),
---                           decrypts with every file in identities_dir
---   plugin age passphrase   passphrase (asked once per batch, via age-plugin-batchpass)
+--   plugin age              encrypt to recipients from recipients_dir (fzf pick if several)
+--   plugin age passphrase   encrypt with a passphrase (asked once per batch, via age-plugin-batchpass)
 -- Files already age-encrypted (by header) are decrypted, the rest encrypted.
+-- Decryption follows each file's header, whatever the mode: passphrase-encrypted
+-- files ask for the passphrase, the rest use every identity in identities_dir.
 
 local MAX_SUFFIX = 10000
 
@@ -39,14 +40,45 @@ local get_paths = ya.sync(function()
 	return list
 end)
 
-local function is_age_file(path)
+local BINARY_HEADER = "age-encryption.org/v1\n"
+local ARMOR_HEADER = "-----BEGIN AGE ENCRYPTED FILE-----"
+local BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function base64_decode(text)
+	local bytes, buffer, bit_count = {}, 0, 0
+	for char in text:gmatch("[%w+/]") do
+		buffer = (buffer << 6) | (BASE64_ALPHABET:find(char, 1, true) - 1)
+		bit_count = bit_count + 6
+		if bit_count >= 8 then
+			bit_count = bit_count - 8
+			bytes[#bytes + 1] = string.char((buffer >> bit_count) & 0xFF)
+			buffer = buffer & ((1 << bit_count) - 1)
+		end
+	end
+	return table.concat(bytes)
+end
+
+-- nil for non-age files, otherwise "passphrase" or "key".
+local function age_kind(path)
 	local f = io.open(path, "rb")
 	if not f then
-		return false
+		return nil
 	end
-	local head = f:read(34) or ""
+	-- Enough for the version line and the start of the first stanza, even armored.
+	local head = f:read(200) or ""
 	f:close()
-	return head:sub(1, 22) == "age-encryption.org/v1\n" or head == "-----BEGIN AGE ENCRYPTED FILE-----"
+	if head:sub(1, #ARMOR_HEADER) == ARMOR_HEADER then
+		local first_line = head:sub(#ARMOR_HEADER + 1):match("^\r?\n([^\r\n]+)")
+		head = base64_decode(first_line or "")
+	elseif head:sub(1, #BINARY_HEADER) ~= BINARY_HEADER then
+		return nil
+	end
+	-- A scrypt stanza is always the only one, so it's the first. Both `age -p` and
+	-- `-j batchpass` write it (checked with age 1.4.0, binary and armored).
+	if head:sub(#BINARY_HEADER + 1, #BINARY_HEADER + 10) == "-> scrypt " then
+		return "passphrase"
+	end
+	return "key"
 end
 
 local function exists(path)
@@ -209,86 +241,95 @@ return {
 			return
 		end
 
-		local to_encrypt, to_decrypt = {}, {}
+		local to_encrypt, key_decrypt, passphrase_decrypt = {}, {}, {}
 		for _, path in ipairs(paths) do
 			local cha = fs.cha(Url(path), true)
 			if cha and not cha.is_dir then
-				if is_age_file(path) then
-					to_decrypt[#to_decrypt + 1] = path
+				local kind = age_kind(path)
+				if kind == "passphrase" then
+					passphrase_decrypt[#passphrase_decrypt + 1] = path
+				elseif kind == "key" then
+					key_decrypt[#key_decrypt + 1] = path
 				else
 					to_encrypt[#to_encrypt + 1] = path
 				end
 			end
 		end
-		if #to_encrypt + #to_decrypt == 0 then
+		if #to_encrypt + #key_decrypt + #passphrase_decrypt == 0 then
 			notify("No regular files selected", "warn")
 			return
 		end
 
-		local enc_args, dec_args, passphrase
+		local recipients_dir, identities_dir = get_config()
+		local errors = {}
+		local key_dec_args
 		-- Passphrase-protected identity files make age prompt on the tty.
 		local needs_tty = false
-		if use_passphrase then
+		local identities = #key_decrypt > 0 and list_files(identities_dir) or {}
+		if #key_decrypt > 0 and #identities == 0 then
+			-- Skip just these, so the rest of the selection still gets processed.
+			errors[#errors + 1] =
+				string.format("No identities in %s, skipped %d key-encrypted file(s)", identities_dir, #key_decrypt)
+			key_decrypt = {}
+		end
+		if #key_decrypt > 0 then
+			key_dec_args = { "-d" }
+			for _, name in ipairs(identities) do
+				local identity = identities_dir .. "/" .. name
+				key_dec_args[#key_dec_args + 1] = "-i"
+				key_dec_args[#key_dec_args + 1] = identity
+				needs_tty = needs_tty or age_kind(identity) ~= nil
+			end
+		end
+
+		local passphrase
+		local encrypt_with_passphrase = use_passphrase and #to_encrypt > 0
+		if encrypt_with_passphrase or #passphrase_decrypt > 0 then
 			local err
-			passphrase, err = ask_passphrase(#to_encrypt > 0)
+			passphrase, err = ask_passphrase(encrypt_with_passphrase)
 			if not passphrase then
 				if err then
 					notify(err, "error")
 				end
 				return
 			end
+		end
+
+		local enc_args
+		if encrypt_with_passphrase then
 			enc_args = { "-e", "-j", "batchpass" }
-			dec_args = { "-d", "-j", "batchpass" }
-		else
-			local recipients_dir, identities_dir = get_config()
-			if #to_encrypt > 0 then
-				local recipients, err = pick_recipients(recipients_dir)
-				if not recipients then
-					if err then
-						notify(err, "error")
-					end
-					return
+		elseif #to_encrypt > 0 then
+			local recipients, err = pick_recipients(recipients_dir)
+			if not recipients then
+				if err then
+					notify(err, "error")
 				end
-				enc_args = { "-e" }
-				for _, file in ipairs(recipients) do
-					enc_args[#enc_args + 1] = "-R"
-					enc_args[#enc_args + 1] = file
-				end
+				return
 			end
-			if #to_decrypt > 0 then
-				local identities = list_files(identities_dir)
-				if #identities == 0 then
-					notify("No identities in " .. identities_dir, "error")
-					return
-				end
-				dec_args = { "-d" }
-				for _, name in ipairs(identities) do
-					local identity = identities_dir .. "/" .. name
-					dec_args[#dec_args + 1] = "-i"
-					dec_args[#dec_args + 1] = identity
-					needs_tty = needs_tty or is_age_file(identity)
-				end
+			enc_args = { "-e" }
+			for _, file in ipairs(recipients) do
+				enc_args[#enc_args + 1] = "-R"
+				enc_args[#enc_args + 1] = file
 			end
 		end
 
-		local errors, encrypted, decrypted = {}, 0, 0
-		for _, path in ipairs(to_encrypt) do
-			local ok, err = process(path, encrypted_name(path), enc_args, passphrase)
-			if ok then
-				encrypted = encrypted + 1
-			else
-				errors[#errors + 1] = err
+		local function run_batch(paths_to_process, name_for, args, batch_passphrase)
+			local count = 0
+			for _, path in ipairs(paths_to_process) do
+				local ok, err = process(path, name_for(path), args, batch_passphrase)
+				if ok then
+					count = count + 1
+				else
+					errors[#errors + 1] = err
+				end
 			end
+			return count
 		end
-		local permit = (needs_tty and #to_decrypt > 0) and ui.hide() or nil
-		for _, path in ipairs(to_decrypt) do
-			local ok, err = process(path, decrypted_name(path), dec_args, passphrase)
-			if ok then
-				decrypted = decrypted + 1
-			else
-				errors[#errors + 1] = err
-			end
-		end
+
+		local encrypted = run_batch(to_encrypt, encrypted_name, enc_args, encrypt_with_passphrase and passphrase or nil)
+		local decrypted = run_batch(passphrase_decrypt, decrypted_name, { "-d", "-j", "batchpass" }, passphrase)
+		local permit = (needs_tty and #key_decrypt > 0) and ui.hide() or nil
+		decrypted = decrypted + run_batch(key_decrypt, decrypted_name, key_dec_args, nil)
 		if permit then
 			permit:drop()
 		end

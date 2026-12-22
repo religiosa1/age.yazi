@@ -142,9 +142,65 @@ function ui.hide()
 end
 
 -- age -----------------------------------------------------------------------
--- Fake encrypted file: HEADER, a "to <token> <token>..." line, then the plaintext.
--- Tokens are "key:<line>" per recipient line and "pass:<passphrase>". Identity
--- files use the same lines as recipients files, so matching is plain equality.
+-- Fake encrypted file: HEADER, one stanza line per recipient, "---", then the
+-- plaintext. Stanzas are "-> scrypt <passphrase>" or "-> X25519 <key line>";
+-- armored files base64 the whole thing like real age. Tests name stanzas by
+-- token ("pass:<passphrase>", "key:<line>"). Identity files use the same lines
+-- as recipients files, so matching is plain equality.
+
+local STANZA_FOR_TOKEN = { pass = "scrypt", key = "X25519" }
+local TOKEN_FOR_STANZA = { scrypt = "pass", X25519 = "key" }
+local ARMOR_FOOTER = "-----END AGE ENCRYPTED FILE-----\n"
+local BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function base64(data)
+	local chars = {}
+	for i = 1, #data, 3 do
+		local a, b, c = data:byte(i, i + 2)
+		local n = (a << 16) | ((b or 0) << 8) | (c or 0)
+		for j = 0, 3 do
+			if j <= #data - i + 1 then
+				local index = ((n >> (18 - 6 * j)) & 63) + 1
+				chars[#chars + 1] = BASE64_ALPHABET:sub(index, index)
+			else
+				chars[#chars + 1] = "="
+			end
+		end
+	end
+	return table.concat(chars)
+end
+
+local function unbase64(text)
+	local bytes, buffer, bit_count = {}, 0, 0
+	for char in text:gmatch("[%w+/]") do
+		buffer = ((buffer << 6) | (BASE64_ALPHABET:find(char, 1, true) - 1)) & 0xFFFFFF
+		bit_count = bit_count + 6
+		if bit_count >= 8 then
+			bit_count = bit_count - 8
+			bytes[#bytes + 1] = string.char((buffer >> bit_count) & 0xFF)
+		end
+	end
+	return table.concat(bytes)
+end
+
+local function armor(binary)
+	local lines = { M.ARMOR_HEADER }
+	local encoded = base64(binary)
+	for i = 1, #encoded, 64 do
+		lines[#lines + 1] = encoded:sub(i, i + 63) .. "\n"
+	end
+	lines[#lines + 1] = ARMOR_FOOTER
+	return table.concat(lines)
+end
+
+local function build_encrypted(tokens, plaintext)
+	local stanzas = {}
+	for _, token in ipairs(tokens) do
+		local kind, value = token:match("^(%a+):(.*)$")
+		stanzas[#stanzas + 1] = "-> " .. STANZA_FOR_TOKEN[kind] .. " " .. value .. "\n"
+	end
+	return M.HEADER .. table.concat(stanzas) .. "---\n" .. plaintext
+end
 
 local function key_lines(content)
 	local lines = {}
@@ -156,18 +212,30 @@ local function key_lines(content)
 	return lines
 end
 
+-- Returns a set of tokens and the plaintext, or nil if there's no age header.
 local function parse_encrypted(content)
-	local body = content:match("^" .. M.HEADER:gsub("%p", "%%%0") .. "(.*)$")
-		or content:match("^" .. M.ARMOR_HEADER:gsub("%p", "%%%0") .. "(.*)$")
-	if not body then
+	if content:sub(1, #M.ARMOR_HEADER) == M.ARMOR_HEADER then
+		local body_end = content:find(ARMOR_FOOTER, 1, true) or #content + 1
+		content = unbase64(content:sub(#M.ARMOR_HEADER + 1, body_end - 1))
+	end
+	if content:sub(1, #M.HEADER) ~= M.HEADER then
 		return nil
 	end
-	local to, plaintext = body:match("^to ([^\n]*)\n(.*)$")
+	local stanzas, plaintext = content:sub(#M.HEADER + 1):match("^(.-)%-%-%-\n(.*)$")
 	local tokens = {}
-	for token in (to or ""):gmatch("%S+") do
-		tokens[token] = true
+	for kind, value in (stanzas or ""):gmatch("%-> (%S+) ([^\n]*)\n") do
+		tokens[TOKEN_FOR_STANZA[kind] .. ":" .. value] = true
 	end
 	return tokens, plaintext or ""
+end
+
+local function has_passphrase_stanza(tokens)
+	for token in pairs(tokens) do
+		if token:match("^pass:") then
+			return true
+		end
+	end
+	return false
 end
 
 local function age_fail(target, message)
@@ -228,7 +296,7 @@ local function fake_age(cmd)
 				tokens[#tokens + 1] = "key:" .. line
 			end
 		end
-		M.entries[target] = { content = M.HEADER .. "to " .. table.concat(tokens, " ") .. "\n" .. source.content }
+		M.entries[target] = { content = build_encrypted(tokens, source.content) }
 		return { status = { success = true, code = 0 }, stdout = "", stderr = "" }
 	end
 
@@ -237,9 +305,14 @@ local function fake_age(cmd)
 		return age_fail(target, "invalid header")
 	end
 	if batchpass then
+		if not has_passphrase_stanza(tokens) then
+			return age_fail(target, "batchpass plugin: file is not passphrase-encrypted")
+		end
 		if not tokens["pass:" .. passphrase] then
 			return age_fail(target, "batchpass plugin: incorrect passphrase")
 		end
+	elseif has_passphrase_stanza(tokens) then
+		return age_fail(target, "file is passphrase-encrypted but identities were specified")
 	else
 		local matched = false
 		for _, file in ipairs(identity_files) do
@@ -363,7 +436,8 @@ end
 --- Builds fake encrypted content readable by fake age.
 ---@param tokens string[] e.g. { "key:K1" } or { "pass:secret" }
 function M.encrypted(tokens, plaintext, armored)
-	return (armored and M.ARMOR_HEADER or M.HEADER) .. "to " .. table.concat(tokens, " ") .. "\n" .. plaintext
+	local binary = build_encrypted(tokens, plaintext)
+	return armored and armor(binary) or binary
 end
 
 return M
