@@ -73,7 +73,8 @@ local function age_kind(path)
 	elseif head:sub(1, #BINARY_HEADER) ~= BINARY_HEADER then
 		return nil
 	end
-	-- A scrypt stanza is always the only one, so it's the first.
+	-- A scrypt stanza is always the only one, so it's the first. Both `age -p` and
+	-- `-j batchpass` write it (checked with age 1.4.0, binary and armored).
 	if head:sub(#BINARY_HEADER + 1, #BINARY_HEADER + 10) == "-> scrypt " then
 		return "passphrase"
 	end
@@ -260,15 +261,18 @@ return {
 		end
 
 		local recipients_dir, identities_dir = get_config()
+		local errors = {}
 		local key_dec_args
 		-- Passphrase-protected identity files make age prompt on the tty.
 		local needs_tty = false
+		local identities = #key_decrypt > 0 and list_files(identities_dir) or {}
+		if #key_decrypt > 0 and #identities == 0 then
+			-- Skip just these, so the rest of the selection still gets processed.
+			errors[#errors + 1] =
+				string.format("No identities in %s, skipped %d key-encrypted file(s)", identities_dir, #key_decrypt)
+			key_decrypt = {}
+		end
 		if #key_decrypt > 0 then
-			local identities = list_files(identities_dir)
-			if #identities == 0 then
-				notify("No identities in " .. identities_dir, "error")
-				return
-			end
 			key_dec_args = { "-d" }
 			for _, name in ipairs(identities) do
 				local identity = identities_dir .. "/" .. name
@@ -309,7 +313,6 @@ return {
 			end
 		end
 
-		local errors = {}
 		local function run_batch(paths_to_process, name_for, args, batch_passphrase)
 			local count = 0
 			for _, path in ipairs(paths_to_process) do

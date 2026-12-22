@@ -372,6 +372,23 @@ tests["missing identities is an error"] = function()
 	expect_notice("error", "No identities in " .. IDENTITIES)
 end
 
+tests["missing identities skips only key files"] = function()
+	passphrase_run({
+		files = {
+			["a.txt"] = file("a"),
+			["key.age"] = file(mock.encrypted({ "key:K1" }, "k")),
+			["pass.age"] = file(mock.encrypted({ "pass:pw" }, "p")),
+		},
+		selected = { "a.txt", "key.age", "pass.age" },
+		keys = {},
+		input_replies = confirmed("pw"),
+	})
+	expect_equal(listing(), "a.txt a.txt.age key.age pass pass.age", "listing")
+	expect_equal(#age_calls(), 2, "age runs")
+	expect_notice("error", "Encrypted 1, decrypted 1")
+	expect_contains(last_notice().content, "No identities in " .. IDENTITIES .. ", skipped 1", "notification")
+end
+
 tests["passphrase-protected identity hides ui while decrypting"] = function()
 	local keys = { [IDENTITIES .. "/me"] = file(mock.encrypted({ "pass:pw" }, "K1\n")) }
 	run({ files = { ["a.age"] = file(mock.encrypted({ "key:K1" }, "x")) }, hovered = "a.age", keys = keys })
